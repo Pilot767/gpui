@@ -14,6 +14,13 @@ use crate::{
     shape::{Middle, Row, Shape, Shapes, Side, ceil, floor},
 };
 
+/// Whether a quad draws the same color over all of its pixels.
+pub(crate) fn is_plain(quad: &Quad) -> bool {
+    quad.border_widths == Edges::default()
+        && quad.corner_radii == Corners::default()
+        && quad.background.as_solid().is_some()
+}
+
 pub(crate) fn draw(
     quad: &Quad,
     shapes: &mut Shapes,
@@ -27,9 +34,7 @@ pub(crate) fn draw(
     if area.is_empty() {
         return;
     }
-    let has_border = quad.border_widths != Edges::default();
-    if !has_border
-        && quad.corner_radii == Corners::default()
+    if is_plain(quad)
         && let Some(color) = quad.background.as_solid()
     {
         let wash = Wash::new(blend::color(color));
@@ -38,6 +43,7 @@ pub(crate) fn draw(
         }
         return;
     }
+    let has_border = quad.border_widths != Edges::default();
     let shape = shapes.get(
         &quad.bounds,
         &quad.corner_radii,

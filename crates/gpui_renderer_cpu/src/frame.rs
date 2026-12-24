@@ -13,6 +13,7 @@ use gpui::{
     BackgroundKind, Bounds, Corners, Edges, MonochromeSprite, PaintedPath, PolychromeSprite,
     PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SubpixelSprite, Underline,
 };
+use smallvec::SmallVec;
 
 use crate::{
     Canvas, DamageRegion,
@@ -52,6 +53,12 @@ const MOST_PARTS: usize = 24;
 
 /// After finding this many covers, a frame stops looking for more.
 const MOST_COVERS: usize = 32;
+
+/// Behind fewer pixels of a panel of a window, it takes longer to leave out what it hides.
+const PANEL: i64 = 1 << 12;
+
+/// How many panels are looked for in the rows of a band.
+const PANELS: usize = 8;
 
 /// How to draw a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -229,6 +236,76 @@ impl<'a> Batches<'a> {
             }
             let quad = quads.iter().rposition(|quad| covers_opaquely(quad, area))?;
             Some((index, quad))
+        })
+    }
+
+    /// Finds the last opaque quads that go through all rows of `part`, such as the sidebar and the
+    /// other panels of a window. The window itself is behind them, and most of it isn't visible.
+    pub(crate) fn panels(&self, part: DamageRegion) -> Panels {
+        if pixels(&part) < PANEL {
+            return Panels::default();
+        }
+        let quads = self.0.iter().enumerate().rev().flat_map(|(index, batch)| {
+            let quads = match batch.primitives {
+                Primitives::Quads(quads)
+                    if batch.rows.start <= part.top && batch.rows.end >= part.bottom =>
+                {
+                    quads
+                }
+                _ => &[],
+            };
+            let quads = quads.iter().enumerate().rev();
+            quads.map(move |(quad_index, quad)| ((index, quad_index), quad))
+        });
+        let panels = quads.filter_map(|(index, quad)| {
+            let area = covered(&quad.bounds, &quad.content_mask, part);
+            let is_panel = (area.top, area.bottom) == (part.top, part.bottom)
+                && pixels(&area) >= PANEL
+                && covers_opaquely(quad, area);
+            is_panel.then_some((index, area.left..area.right))
+        });
+        Panels(panels.take(PANELS).collect())
+    }
+}
+
+/// Opaque quads that go through all rows of a band, with their columns.
+#[derive(Default)]
+pub(crate) struct Panels(SmallVec<[((usize, usize), Range<i32>); PANELS]>);
+
+impl Panels {
+    /// The parts of `area` where no panel hides the primitive at `index`, or what is behind the
+    /// first one.
+    pub(crate) fn in_front_of(
+        &self,
+        index: Option<(usize, usize)>,
+        area: DamageRegion,
+    ) -> impl Iterator<Item = DamageRegion> {
+        let hides = move |(panel, _): &&((usize, usize), Range<i32>)| Some(*panel) > index;
+        let mut left = area.left;
+        std::iter::from_fn(move || {
+            while let Some((_, columns)) =
+                self.0.iter().filter(hides).find(|(_, c)| c.contains(&left))
+            {
+                left = columns.end;
+            }
+            if left >= area.right {
+                return None;
+            }
+            let starts = self
+                .0
+                .iter()
+                .filter(hides)
+                .map(|(_, columns)| columns.start);
+            let right = starts
+                .filter(|start| *start > left)
+                .fold(area.right, i32::min);
+            let part = DamageRegion {
+                left,
+                right,
+                ..area
+            };
+            left = right;
+            Some(part)
         })
     }
 }
@@ -441,9 +518,12 @@ impl Painter {
         part: DamageRegion,
         cover: Option<(usize, usize)>,
     ) {
+        let panels = frame.batches.panels(part);
         if cover.is_none() {
-            for (_, row) in canvas.rows(part) {
-                row.fill(frame.background);
+            for part in panels.in_front_of(None, part) {
+                for (_, row) in canvas.rows(part) {
+                    row.fill(frame.background);
+                }
             }
         }
         let mut covers = None;
@@ -462,9 +542,9 @@ impl Painter {
                 Primitives::Quads(quads) => {
                     let first = std::mem::take(&mut first);
                     for (index, quad) in quads.iter().enumerate().skip(first) {
+                        let place = (number, index);
                         if quad.background.as_solid().is_none() {
                             let area = covered(&quad.bounds, &quad.content_mask, part);
-                            let place = (number, index);
                             for area in self.visible(frame, &mut covers, place, area, part) {
                                 quad::draw(
                                     quad,
@@ -477,14 +557,23 @@ impl Painter {
                             }
                             continue;
                         }
-                        quad::draw(
-                            quad,
-                            &mut self.shapes,
-                            &mut self.strips,
-                            &mut self.ramps,
-                            canvas,
-                            region,
-                        );
+                        let mut draw = |canvas: &mut Canvas<'_>| {
+                            quad::draw(
+                                quad,
+                                &mut self.shapes,
+                                &mut self.strips,
+                                &mut self.ramps,
+                                canvas,
+                                region,
+                            );
+                        };
+                        if quad::is_plain(quad) {
+                            for part in panels.in_front_of(Some(place), part) {
+                                draw(&mut canvas.limited(part));
+                            }
+                        } else {
+                            draw(canvas);
+                        }
                     }
                 }
                 Primitives::Paths(paths) => {

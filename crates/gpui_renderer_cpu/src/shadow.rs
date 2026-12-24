@@ -139,7 +139,7 @@ fn blend_strengths(pixels: &mut [u32], color: Color, strengths: &mut [u16]) {
     for strength in &mut *strengths {
         *strength = upper_half(*strength, alpha);
     }
-    blend::blend_mask(pixels, color, strengths);
+    blend::blend_smooth_mask(pixels, color, strengths);
 }
 
 /// Raph Levien's approximation of a blurred box with rounded corners. See

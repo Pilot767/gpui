@@ -23,7 +23,7 @@ use gpui_renderer_wgpu::WgpuHeadlessRenderer;
 use super::CpuHeadlessRenderer;
 use crate::{
     Canvas, CpuRenderer, DamageRegion,
-    frame::{COSTLY, Plan},
+    frame::{Batches, COSTLY, Plan},
 };
 
 /// How many scenes each test draws, and the width and height of each.
@@ -754,5 +754,50 @@ fn backgrounds_look_the_same_without_their_hidden_parts() -> Result<()> {
         });
         assert!(whole == bands, "scene {seed} differs");
     }
+    Ok(())
+}
+
+#[test]
+fn leaving_out_what_panels_hide_changes_no_pixel() -> Result<()> {
+    let mut renderer = CpuRenderer::default();
+    let tiles = insert_tiles(&**renderer.sprite_atlas())?;
+    let whole = DamageRegion {
+        left: 0,
+        top: 0,
+        right: SIDE,
+        bottom: SIDE,
+    };
+    let mut hidden = 0;
+    for seed in 1..=SCENES {
+        let mut random = Random::new(seed);
+        let scale = random.pick(&[1.0, 1.25, 1.5, 2.0]);
+        let mut scene = Scene::default();
+        for _ in 0..=random.below(6) {
+            let (left, width) = (random.eighths(120), 40.0 + random.eighths(80));
+            let top = random.pick(&[0.0, 0.0, 0.0, 0.5, 7.25]);
+            let bounds = scaled([left, top], [width, SIDE as f32], 1.0);
+            scene.insert_primitive(Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: random.background(),
+                ..Quad::default()
+            });
+            for _ in 0..random.below(8) {
+                scene.insert_primitive(any(&mut random, scale, &tiles));
+            }
+        }
+        scene.finish();
+        let panels = Batches::new(&scene).panels(whole);
+        hidden += usize::from(!panels.in_front_of(None, whole).eq([whole]));
+        // Bands of 16 rows are too small for panels.
+        let [once, bands] = [usize::MAX, 16].map(|rows| {
+            let mut pixels = vec![0x8080_8080; (SIDE * SIDE) as usize];
+            let canvas = Canvas::new(&mut pixels, SIDE as usize, SIDE as usize);
+            renderer.draw_regions(&scene, canvas, &[whole], Plan { threads: 1, rows });
+            pixels
+        });
+        assert!(once == bands, "scene {seed} has other pixels");
+    }
+    assert!(hidden > SCENES as usize / 4, "only {hidden} have panels");
     Ok(())
 }

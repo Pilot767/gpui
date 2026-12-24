@@ -24,7 +24,19 @@ pub(crate) struct Glyphs {
     /// Memory for sprites that don't show their tile as it is.
     coverage: Vec<u8>,
     subpixel_coverage: Vec<u32>,
+    blocks: Vec<Block>,
 }
+
+/// Neighboring pixels that a glyph covers at least in part.
+struct Block {
+    /// How far it is from the first pixel of the glyph.
+    offset: usize,
+    weights: [Channels; BLOCK],
+}
+
+/// How many texels of a glyph are looked up before their pixels are blended. The weights of so
+/// many stay in the fastest cache.
+const TEXELS: usize = 1024;
 
 /// A text color with the weight that every coverage gives it, for each channel of a pixel.
 struct Ink {
@@ -40,6 +52,7 @@ impl Default for Glyphs {
             inks: Cache::default(),
             coverage: Vec::new(),
             subpixel_coverage: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 }
@@ -71,7 +84,7 @@ impl Glyphs {
             let stride = canvas.stride();
             let pixels = canvas.pixels_from(area.left, area.top);
             with_whole_blocks(pixels, stride, &tile, |pixels| {
-                ink.blend_monochrome(pixels, stride, tile);
+                ink.blend_monochrome(pixels, stride, tile, &mut self.blocks);
             });
         }
         self.coverage = buffer;
@@ -104,7 +117,7 @@ impl Glyphs {
             let stride = canvas.stride();
             let pixels = canvas.pixels_from(area.left, area.top);
             with_whole_blocks(pixels, stride, &tile, |pixels| {
-                ink.blend_subpixel(pixels, stride, tile, is_bgr);
+                ink.blend_subpixel(pixels, stride, tile, is_bgr, &mut self.blocks);
             });
         }
         self.subpixel_coverage = buffer;
@@ -155,60 +168,83 @@ impl Ink {
     }
 
     #[inline(never)]
-    fn blend_monochrome(&self, pixels: &mut [u32], stride: usize, tile: Tile<'_, u8>) {
+    fn blend_monochrome(
+        &self,
+        pixels: &mut [u32],
+        stride: usize,
+        tile: Tile<'_, u8>,
+        blocks: &mut Vec<Block>,
+    ) {
         let [weights] = self.weights.as_slice() else {
             return;
         };
-        for_each_block(pixels, stride, tile, |pixels, coverage| {
-            if *coverage != [0; BLOCK] {
-                let weights = coverage.map(|coverage| weights[usize::from(coverage)]);
-                blend::blend_weighted(pixels, &self.channels, &weights);
-            }
+        self.blend(pixels, stride, tile, blocks, |coverage| {
+            (*coverage != [0; BLOCK])
+                .then(|| coverage.map(|coverage| weights[usize::from(coverage)]))
         });
     }
 
     #[inline(never)]
-    fn blend_subpixel(&self, pixels: &mut [u32], stride: usize, tile: Tile<'_, u32>, is_bgr: bool) {
+    fn blend_subpixel(
+        &self,
+        pixels: &mut [u32],
+        stride: usize,
+        tile: Tile<'_, u32>,
+        is_bgr: bool,
+        blocks: &mut Vec<Block>,
+    ) {
         let [blue, green, red] = self.weights.as_slice() else {
             return;
         };
-        for_each_block(pixels, stride, tile, |pixels, coverage| {
+        self.blend(pixels, stride, tile, blocks, |coverage| {
             let [a, b, c, d] = *coverage;
-            if (a | b | c | d) & 0x00ff_ffff == 0 {
-                return;
-            }
-            let weights = coverage.map(|coverage| {
-                let [mut b, g, mut r, _] = coverage.to_le_bytes().map(usize::from);
-                if is_bgr {
-                    std::mem::swap(&mut b, &mut r);
-                }
-                // The window stays as transparent as it is.
-                [blue[b][0], green[g][0], red[r][0], 0]
-            });
-            blend::blend_weighted(pixels, &self.channels, &weights);
+            ((a | b | c | d) & 0x00ff_ffff != 0).then(|| {
+                coverage.map(|coverage| {
+                    let [mut b, g, mut r, _] = coverage.to_le_bytes().map(usize::from);
+                    if is_bgr {
+                        std::mem::swap(&mut b, &mut r);
+                    }
+                    // The window stays as transparent as it is.
+                    [blue[b][0], green[g][0], red[r][0], 0]
+                })
+            })
         });
     }
-}
 
-/// Calls `blend` for every block of a tile and the pixels under it. The tile starts at the first
-/// of `pixels`, whose rows are `stride` apart.
-#[inline(always)]
-fn for_each_block<T: Texel>(
-    mut pixels: &mut [u32],
-    stride: usize,
-    tile: Tile<'_, T>,
-    blend: impl Fn(&mut [u32; BLOCK], &[T; BLOCK]),
-) {
-    debug_assert!(tile.is_padded);
-    let width = tile.width.next_multiple_of(BLOCK);
-    let mut texels = tile.texels;
-    for _ in 0..tile.height {
-        let blocks = texels[..width].as_chunks().0;
-        for (pixels, texels) in pixels[..width].as_chunks_mut().0.iter_mut().zip(blocks) {
-            blend(pixels, texels);
+    /// Blends the color over the pixels under a tile, which starts at the first of `pixels`, whose
+    /// rows are `stride` apart. `weights` tells how strongly in each block, if at all.
+    ///
+    /// The weights of a pixel are stored one pixel at a time and loaded for a whole block. Right
+    /// after the stores, a processor has to wait for that. So the weights of many blocks are
+    /// looked up before the first one is blended.
+    #[inline(always)]
+    fn blend<T: Texel>(
+        &self,
+        pixels: &mut [u32],
+        stride: usize,
+        tile: Tile<'_, T>,
+        blocks: &mut Vec<Block>,
+        weights: impl Fn(&[T; BLOCK]) -> Option<[Channels; BLOCK]>,
+    ) {
+        debug_assert!(tile.is_padded);
+        let width = tile.width.next_multiple_of(BLOCK);
+        let rows = (TEXELS / width).max(1);
+        for first in (0..tile.height).step_by(rows) {
+            blocks.clear();
+            for y in first..tile.height.min(first + rows) {
+                let texels = tile.texels[y * tile.stride..][..width].as_chunks().0;
+                blocks.extend(texels.iter().enumerate().filter_map(|(index, texels)| {
+                    let weights = weights(texels)?;
+                    let offset = y * stride + index * BLOCK;
+                    Some(Block { offset, weights })
+                }));
+            }
+            for Block { offset, weights } in &*blocks {
+                if let Some(pixels) = pixels[*offset..].first_chunk_mut() {
+                    blend::blend_weighted(pixels, &self.channels, weights);
+                }
+            }
         }
-        texels = texels.get(tile.stride..).unwrap_or_default();
-        pixels = pixels.get_mut(stride..).unwrap_or_default();
     }
 }
 

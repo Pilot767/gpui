@@ -964,6 +964,54 @@ mod tests {
     }
 
     #[test]
+    fn what_the_panels_of_a_window_hide_is_not_drawn() {
+        const WIDTH: i32 = 640;
+        let area = |left, right| DamageRegion {
+            left,
+            top: 0,
+            right,
+            bottom: 64,
+        };
+        let panel = |left: i32, right: i32, height: f32, color: Hsla| {
+            let bounds = Bounds {
+                origin: point((left as f32).into(), 0.0.into()),
+                size: size(((right - left) as f32).into(), height.into()),
+            };
+            quad(bounds, color)
+        };
+        let window = scene([
+            panel(0, WIDTH, 64.0, gpui::white()),
+            panel(0, 180, 64.0, gpui::red()),
+            panel(182, 500, 64.0, gpui::blue()),
+            // These don't hide enough.
+            panel(500, WIDTH, 63.0, gpui::green()),
+            panel(182, 500, 64.0, gpui::black().opacity(0.5)),
+            panel(200, 260, 64.0, gpui::black()),
+        ]);
+        let panels = Batches::new(&window).panels(area(0, WIDTH));
+        let visible = |index| {
+            let parts = panels.in_front_of(index, area(0, WIDTH));
+            parts
+                .map(|part| (part.left, part.right))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible(None), []);
+        assert_eq!(visible(Some((0, 0))), [(180, 182), (500, WIDTH)]);
+        assert_eq!(visible(Some((0, 1))), [(0, 182), (500, WIDTH)]);
+        assert_eq!(visible(Some((0, 2))), [(0, WIDTH)]);
+        assert_eq!(visible(Some((1, 0))), [(0, WIDTH)]);
+
+        let mut pixels = vec![0; (WIDTH * 64) as usize];
+        let canvas = Canvas::new(&mut pixels, WIDTH as usize, 64);
+        CpuRenderer::default().draw(&window, canvas, 1);
+        let color = |x: usize| pixels[x];
+        assert_eq!(
+            [0, 181, 639].map(color),
+            [0xffff_0000, u32::MAX, 0xff00_8000]
+        );
+    }
+
+    #[test]
     fn what_a_new_frame_of_a_video_hides_is_not_drawn() -> Result<()> {
         const SIDE: usize = 400;
         let whole = DamageRegion {

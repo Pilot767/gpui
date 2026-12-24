@@ -357,6 +357,51 @@ pub(crate) fn blend_mask(pixels: &mut [u32], color: Color, weights: &[u16]) {
     }
 }
 
+/// How many weights are repeated for all channels before their pixels are blended.
+const RUN: usize = 32;
+
+/// Like [`blend_mask`] for weights that change from pixel to pixel, most of which are neither zero
+/// nor [`FULL`].
+///
+/// The repeated weights are stored one pixel at a time and loaded for four. Right after the
+/// stores, a processor has to wait for that, so a whole run is repeated first.
+pub(crate) fn blend_smooth_mask(pixels: &mut [u32], color: Color, weights: &[u16]) {
+    let color = channels(color);
+    let mut repeated = [[0; 4]; RUN];
+    let pixels = &mut pixels[..weights.len()];
+    for (pixels, weights) in pixels.chunks_mut(RUN).zip(weights.chunks(RUN)) {
+        for (repeated, weight) in repeated.iter_mut().zip(weights) {
+            *repeated = [*weight; 4];
+        }
+        let (blocks, rest) = pixels.as_chunks_mut();
+        blend_blocks(blocks, &[color; 4], repeated.as_chunks().0);
+        for (pixel, weight) in rest.iter_mut().zip(&weights[blocks.len() * 4..]) {
+            let mut bytes = pixel.to_le_bytes();
+            for (byte, color) in bytes.iter_mut().zip(color) {
+                *byte = mix(color, *weight, *byte);
+            }
+            *pixel = u32::from_le_bytes(bytes);
+        }
+    }
+}
+
+/// Not inlined for the same reason as [`blend_weighted`].
+#[inline(never)]
+fn blend_blocks(blocks: &mut [[u32; 4]], colors: &[Channels; 4], weights: &[[Channels; 4]]) {
+    for (pixels, weights) in blocks.iter_mut().zip(weights) {
+        let mut bytes = pixels.map(u32::to_le_bytes);
+        for ((byte, color), weight) in bytes
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(colors.as_flattened())
+            .zip(weights.as_flattened())
+        {
+            *byte = mix(*color, *weight, *byte);
+        }
+        *pixels = bytes.map(u32::from_le_bytes);
+    }
+}
+
 /// Copies up to four values and fills up with zeros.
 #[inline(always)]
 pub(crate) fn four_or_fewer<T: Copy + Default>(values: &[T]) -> [T; 4] {
@@ -418,6 +463,10 @@ mod tests {
             assert_blended(&before, &after, color, alpha);
 
             let mut after = before;
+            blend_smooth_mask(&mut after, color, &[weight(alpha); 256]);
+            assert_blended(&before, &after, color, alpha);
+
+            let mut after = before;
             let mut layers = Layers::default();
             (0..before.len()).for_each(|_| layers.push(Layer::new(color)));
             layers.blend(&mut after, 0);
@@ -442,6 +491,9 @@ mod tests {
             Wash::new(color).blend(&mut washed);
             let mut masked = before.to_vec();
             blend_mask(&mut masked, color, &vec![weight(0.5); length]);
+            assert_eq!(washed, masked);
+            let mut masked = before.to_vec();
+            blend_smooth_mask(&mut masked, color, &vec![weight(0.5); length]);
             assert_eq!(washed, masked);
             assert_blended(before, &washed, color, 0.5);
         }
