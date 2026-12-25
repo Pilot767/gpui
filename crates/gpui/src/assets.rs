@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod failed_image_tests;
+#[cfg(feature = "image")]
+mod gif_decoder;
 mod image;
 #[cfg(feature = "image")]
 mod image_adapter;

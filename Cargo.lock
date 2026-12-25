@@ -2157,6 +2157,7 @@ dependencies = [
  "futures",
  "futures-concurrency",
  "getrandom 0.3.4",
+ "gif",
  "gpui-macros",
  "gpui_bench_metrics",
  "gpui_http_client",
